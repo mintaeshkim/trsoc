@@ -1,13 +1,13 @@
 # Trajectory-Regularized Stochastic Optimal Control via KL Divergence
 
-**Mintae Kim and Koushil Sreenath** · [Paper (arXiv v3)](https://arxiv.org/abs/2607.22201v3)
+**Mintae Kim and Koushil Sreenath** · [Paper](https://arxiv.org/abs/2607.22201) (extended version)
 
-Official implementation of the numerical experiments in Section VIII. TRSOC uses a trajectory KL penalty to balance task performance with staying close to a reference trajectory distribution. Both experiments track a figure-eight with a stochastic double integrator.
+Official code for the numerical experiments in Section VIII. Both experiments track a figure-eight with a stochastic double integrator and use a trajectory KL penalty to trade off task cost and reference deviation.
 
-| Experiment | Implementation | Paper figures |
-| --- | --- | --- |
-| Known reference | [Solve the affine LQ problem by backward dynamic programming](trsoc/experiment_1.py) | 1 and 3a |
-| Learned reference | [Fit reference acceleration from simulated state transitions and optimize affine feedback through stochastic rollouts](trsoc/experiment_2.py) | 2, 3b, and 4 |
+| [Known reference](trsoc/experiment_1.py) | [Learned reference](trsoc/experiment_2.py) |
+| :---: | :---: |
+| <img src="assets/known-reference-tradeoff.png" width="380" alt="Task cost versus deviation from the known reference"> | <img src="assets/learned-reference-tradeoff.png" width="380" alt="Task cost versus deviation from the learned reference"> |
+| Backward dynamic programming · Figs. 1 and 3a | Reference learning and affine feedback · Figs. 2, 3b, and 4 |
 
 ## Setup
 
@@ -49,13 +49,11 @@ To choose a custom location, pass `--output-dir` to the experiment and `--data-d
 ## Citation
 
 ```bibtex
-@misc{kim2026trsoc,
-  title         = {Trajectory-Regularized Stochastic Optimal Control via {KL} Divergence},
-  author        = {Kim, Mintae and Sreenath, Koushil},
-  year          = {2026},
-  eprint        = {2607.22201},
-  archivePrefix = {arXiv},
-  primaryClass  = {eess.SY},
-  url           = {https://arxiv.org/abs/2607.22201v3}
+@inproceedings{kim2026trsoc,
+  title     = {Trajectory-Regularized Stochastic Optimal Control via {KL} Divergence},
+  author    = {Kim, Mintae and Sreenath, Koushil},
+  booktitle = {2026 IEEE 65th Conference on Decision and Control (CDC)},
+  year      = {2026},
+  url       = {https://arxiv.org/abs/2607.22201}
 }
 ```
