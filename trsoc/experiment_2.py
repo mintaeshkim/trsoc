@@ -1,137 +1,47 @@
-import csv
-from dataclasses import dataclass
+"""Learn reference dynamics from offline transitions and optimize affine TRSOC policies."""
+
+import argparse
+import logging
+from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn as nn
+from torch import nn
+
+if __package__:
+    from . import experiment_io, simulation
+else:
+    import experiment_io
+    import simulation
 
 
 SEED = 7
-np.random.seed(SEED)
-torch.manual_seed(SEED)
-
-DEVICE = "cpu"
 DTYPE = torch.float32
-
-
-@dataclass
-class FigureEightReference:
-    a: float = 1.5
-    b: float = 1.0
-    omega: float = 1.0
-
-    def state_ref(self, t: float) -> np.ndarray:
-        w = self.omega
-        s = np.sin(w * t)
-        c = np.cos(w * t)
-        px = self.a * s
-        py = self.b * s * c
-        vx = self.a * w * c
-        vy = self.b * w * (c**2 - s**2)
-        return np.array([px, py, vx, vy], dtype=np.float64)
-
-    def u_ff(self, t: float) -> np.ndarray:
-        w = self.omega
-        s = np.sin(w * t)
-        ax = -self.a * (w**2) * s
-        ay = -2.0 * self.b * (w**2) * np.sin(2.0 * w * t)
-        return np.array([ax, ay], dtype=np.float64)
-
-
-@dataclass
-class NominalTracker:
-    ref: FigureEightReference
-    kp: float = 2.0
-    kd: float = 1.0
-
-    def control(self, t: float, x: np.ndarray) -> np.ndarray:
-        xref = self.ref.state_ref(t)
-        p = x[:2]
-        v = x[2:]
-        pref = xref[:2]
-        vref = xref[2:]
-        uff = self.ref.u_ff(t)
-        u = uff - self.kp * (p - pref) - self.kd * (v - vref)
-        return u.astype(np.float64)
-
-
-@dataclass
-class DoubleIntegrator2D:
-    dt: float = 0.05
-    sigma_p: float = 0.05
-    sigma_v: float = 0.20
-
-    def matrices_np(self):
-        dt = self.dt
-        A = np.array([
-            [1.0, 0.0, dt, 0.0],
-            [0.0, 1.0, 0.0, dt],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ], dtype=np.float64)
-        B = np.array([
-            [0.0, 0.0],
-            [0.0, 0.0],
-            [dt, 0.0],
-            [0.0, dt],
-        ], dtype=np.float64)
-        return A, B
-
-    def matrices_torch(self):
-        A, B = self.matrices_np()
-        return (
-            torch.tensor(A, dtype=DTYPE, device=DEVICE),
-            torch.tensor(B, dtype=DTYPE, device=DEVICE),
-        )
-
-    def noise_sample_np(self, rng: np.random.Generator) -> np.ndarray:
-        dt = self.dt
-        wp = rng.standard_normal(2) * self.sigma_p * np.sqrt(dt)
-        wv = rng.standard_normal(2) * self.sigma_v * np.sqrt(dt)
-        return np.array([wp[0], wp[1], wv[0], wv[1]], dtype=np.float64)
-
-    def rollout_np(self, x0, controller, horizon_steps, rng):
-        A, B = self.matrices_np()
-        xs = [x0.copy()]
-        us = []
-        for k in range(horizon_steps):
-            t = k * self.dt
-            x = xs[-1]
-            u = controller(k, t, x)
-            w = self.noise_sample_np(rng)
-            x_next = A @ x + B @ u + w
-            xs.append(x_next)
-            us.append(u)
-        return np.array(xs), np.array(us)
+DEVICE = "cpu"
+LOGGER = logging.getLogger(__name__)
 
 
 def collect_offline_data(env, nominal, horizon_steps, n_trajs, seed):
+    """Collect time-stamped state transitions under the nominal tracker."""
+
     rng = np.random.default_rng(seed)
-    X = []
-    Tvals = []
-    Xnext = []
+    controller = simulation.make_nominal_controller(nominal)
+    states, next_states = [], []
     for _ in range(n_trajs):
-        x0 = np.array([
-            rng.uniform(-2.0, 2.0),
-            rng.uniform(-1.5, 1.5),
-            rng.uniform(-0.6, 0.6),
-            rng.uniform(-0.6, 0.6),
-        ], dtype=np.float64)
-        rr = np.random.default_rng(int(rng.integers(0, 10_000_000)))
-        xs, _ = env.rollout_np(x0, lambda k, t, x: nominal.control(t, x), horizon_steps, rr)
-        for k in range(horizon_steps):
-            X.append(xs[k])
-            Tvals.append(k * env.dt)
-            Xnext.append(xs[k + 1])
-    return (
-        np.asarray(X, dtype=np.float64),
-        np.asarray(Tvals, dtype=np.float64),
-        np.asarray(Xnext, dtype=np.float64),
-    )
+        x0 = rng.uniform([-2.0, -1.5, -0.6, -0.6], [2.0, 1.5, 0.6, 0.6])
+        rollout_rng = np.random.default_rng(int(rng.integers(0, 10_000_000)))
+        xs, _ = env.rollout(x0, controller, horizon_steps, rollout_rng)
+        states.append(xs[:-1])
+        next_states.append(xs[1:])
+
+    times = np.tile(np.arange(horizon_steps) * env.dt, n_trajs)
+    return np.concatenate(states), times, np.concatenate(next_states)
 
 
 class ReferenceDriftMLP(nn.Module):
+    """Estimate reference acceleration from state and periodic time features."""
+
     def __init__(self, input_dim=8, hidden_dim=32, output_dim=2):
         super().__init__()
         self.net = nn.Sequential(
@@ -142,107 +52,74 @@ class ReferenceDriftMLP(nn.Module):
             nn.Linear(hidden_dim, output_dim),
         )
 
-    def forward(self, z):
-        return self.net(z)
+    def forward(self, features):
+        return self.net(features)
 
 
-def make_time_state_features_torch(t_scalar: torch.Tensor, x: torch.Tensor, omega: float):
-    if t_scalar.ndim == x.ndim - 1:
-        t_scalar = t_scalar.unsqueeze(-1)
-    wt = omega * t_scalar
+def time_state_features(t, x, omega):
+    wt = omega * t.unsqueeze(-1)
     return torch.cat(
-        [
-            x,
-            torch.sin(wt),
-            torch.cos(wt),
-            torch.sin(2.0 * wt),
-            torch.cos(2.0 * wt),
-        ],
+        [x, torch.sin(wt), torch.cos(wt), torch.sin(2.0 * wt), torch.cos(2.0 * wt)],
         dim=-1,
     )
 
 
 def train_reference_drift_model(
-    X,
-    Tvals,
-    Xnext,
-    env,
-    omega,
-    epochs=500,
-    batch_size=256,
-    lr=1e-3,
-    weight_decay=1e-5,
+    states, times, next_states, env, omega,
+    epochs=500, batch_size=256, lr=1e-3, weight_decay=1e-5,
 ):
-    dt = env.dt
-    Y = (Xnext[:, 2:] - X[:, 2:]) / dt
+    """Fit the acceleration MLP to (v_next - v) / dt and select by validation MSE."""
 
-    n = X.shape[0]
-    idx = np.arange(n)
-    np.random.shuffle(idx)
+    features = time_state_features(
+        torch.as_tensor(times, dtype=DTYPE, device=DEVICE),
+        torch.as_tensor(states, dtype=DTYPE, device=DEVICE),
+        omega,
+    )
+    acceleration = (next_states[:, 2:] - states[:, 2:]) / env.dt
+    targets = torch.as_tensor(acceleration, dtype=DTYPE, device=DEVICE)
 
-    n_train = int(0.8 * n)
-    tr_idx = idx[:n_train]
-    va_idx = idx[n_train:]
+    indices = np.random.RandomState(SEED).permutation(len(states))
+    split = int(0.8 * len(states))
+    train_indices, val_indices = indices[:split], indices[split:]
+    x_train, y_train = features[train_indices], targets[train_indices]
+    x_val, y_val = features[val_indices], targets[val_indices]
 
-    Xtr = torch.tensor(X[tr_idx], dtype=DTYPE, device=DEVICE)
-    Ttr = torch.tensor(Tvals[tr_idx], dtype=DTYPE, device=DEVICE)
-    Ytr = torch.tensor(Y[tr_idx], dtype=DTYPE, device=DEVICE)
-    Xva = torch.tensor(X[va_idx], dtype=DTYPE, device=DEVICE)
-    Tva = torch.tensor(Tvals[va_idx], dtype=DTYPE, device=DEVICE)
-    Yva = torch.tensor(Y[va_idx], dtype=DTYPE, device=DEVICE)
-
-    model = ReferenceDriftMLP(input_dim=8, hidden_dim=32, output_dim=2).to(DEVICE)
-    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
-
+    model = ReferenceDriftMLP().to(device=DEVICE, dtype=DTYPE)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     best_state = None
     best_val = float("inf")
-    patience = 50
     stale = 0
 
     for _ in range(epochs):
         model.train()
-        perm = torch.randperm(Xtr.shape[0], device=DEVICE)
-        Xtr_e = Xtr[perm]
-        Ttr_e = Ttr[perm]
-        Ytr_e = Ytr[perm]
-
-        for i in range(0, Xtr.shape[0], batch_size):
-            xb = Xtr_e[i:i + batch_size]
-            tb = Ttr_e[i:i + batch_size]
-            yb = Ytr_e[i:i + batch_size]
-            feats = make_time_state_features_torch(tb, xb, omega)
-            pred = model(feats)
-            loss = torch.mean((pred - yb) ** 2)
-            opt.zero_grad()
+        shuffled = torch.randperm(len(x_train), device=DEVICE)
+        for batch in shuffled.split(batch_size):
+            loss = (model(x_train[batch]) - y_train[batch]).square().mean()
+            optimizer.zero_grad()
             loss.backward()
-            opt.step()
+            optimizer.step()
 
         model.eval()
         with torch.no_grad():
-            feats_va = make_time_state_features_torch(Tva, Xva, omega)
-            pred_va = model(feats_va)
-            val_loss = torch.mean((pred_va - Yva) ** 2).item()
-
+            val_loss = (model(x_val) - y_val).square().mean().item()
         if val_loss < best_val:
             best_val = val_loss
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_state = deepcopy(model.state_dict())
             stale = 0
         else:
             stale += 1
+            if stale == 50:
+                break
 
-        if stale >= patience:
-            break
-
+    if best_state is None:
+        raise RuntimeError("Reference training did not produce a finite validation loss.")
     model.load_state_dict(best_state)
     return model, best_val
 
 
-def learned_reference_control_torch(model, t_scalar, x, omega):
-    feats = make_time_state_features_torch(t_scalar, x, omega)
-    return model(feats)
-
-
 class TimeVaryingAffinePolicy(nn.Module):
+    """Apply the time-indexed feedback u_k = K_k @ x_k + b_k."""
+
     def __init__(self, horizon_steps, state_dim=4, action_dim=2):
         super().__init__()
         self.K = nn.Parameter(torch.zeros(horizon_steps, action_dim, state_dim, dtype=DTYPE))
@@ -252,412 +129,175 @@ class TimeVaryingAffinePolicy(nn.Module):
         return torch.einsum("as,bs->ba", self.K[k], x) + self.b[k]
 
 
-def reference_state_torch(ref: FigureEightReference, t_scalar):
-    if not torch.is_tensor(t_scalar):
-        t_scalar = torch.tensor(t_scalar, dtype=DTYPE, device=DEVICE)
+def reference_state_torch(ref, t):
     w = ref.omega
-    a = ref.a
-    b = ref.b
-    s = torch.sin(w * t_scalar)
-    c = torch.cos(w * t_scalar)
-    px = a * s
-    py = b * s * c
-    vx = a * w * c
-    vy = b * w * (c**2 - s**2)
-    return torch.stack([px, py, vx, vy], dim=-1)
+    s, c = torch.sin(w * t), torch.cos(w * t)
+    return torch.stack([ref.a * s, ref.b * s * c, ref.a * w * c, ref.b * w * (c**2 - s**2)], dim=-1)
 
 
-def trsoc_loss_mc(
-    env: DoubleIntegrator2D,
-    ref: FigureEightReference,
-    ref_model: nn.Module,
-    policy: TimeVaryingAffinePolicy,
-    x0_batch: torch.Tensor,
-    noise_batch: torch.Tensor,
-    Q_track: torch.Tensor,
-    R_task: torch.Tensor,
-    lam: float,
-):
-    A, B = env.matrices_torch()
-    dt = env.dt
-    W = (1.0 / (env.sigma_v ** 2)) * torch.eye(2, dtype=DTYPE, device=DEVICE)
+def trsoc_loss_mc(env, ref, ref_model, policy, x0_batch, noise_batch, Q_track, R_task, lam):
+    """Differentiate through Euler–Maruyama rollouts for the objective in Eq. 64."""
 
+    A, B = (torch.as_tensor(matrix, dtype=DTYPE, device=DEVICE) for matrix in env.matrices())
+    W = (1.0 / env.sigma_v**2) * torch.eye(2, dtype=DTYPE, device=DEVICE)
     batch_size, N, _ = noise_batch.shape
     x = x0_batch
     total_task = torch.zeros(batch_size, dtype=DTYPE, device=DEVICE)
-    total_dev = torch.zeros(batch_size, dtype=DTYPE, device=DEVICE)
+    total_dev = torch.zeros_like(total_task)
 
     for k in range(N):
-        t = torch.full((batch_size,), k * dt, dtype=DTYPE, device=DEVICE)
-        xref = reference_state_torch(ref, t)
+        t = torch.full((batch_size,), k * env.dt, dtype=DTYPE, device=DEVICE)
+        x_ref = reference_state_torch(ref, t)
         u = policy.action(k, x)
-        uref_hat = learned_reference_control_torch(ref_model, t, x, ref.omega)
+        u_ref = ref_model(time_state_features(t, x, ref.omega))
 
-        e = x - xref
-        d = u - uref_hat
-
-        task_k = (
-            torch.einsum("bi,ij,bj->b", e, Q_track, e)
+        error = x - x_ref
+        delta = u - u_ref
+        task = (
+            torch.einsum("bi,ij,bj->b", error, Q_track, error)
             + torch.einsum("bi,ij,bj->b", u, R_task, u)
         )
-        dev_k = torch.einsum("bi,ij,bj->b", d, W, d)
+        dev = torch.einsum("bi,ij,bj->b", delta, W, delta)
+        total_task = total_task + env.dt * task
+        total_dev = total_dev + env.dt * dev
+        x = x @ A.T + u @ B.T + noise_batch[:, k, :]
 
-        total_task = total_task + task_k * dt
-        total_dev = total_dev + dev_k * dt
-        x = (x @ A.T) + (u @ B.T) + noise_batch[:, k, :]
-
-    total = total_task + 0.5 * lam * total_dev
-    return total.mean(), total_task.mean(), total_dev.mean()
+    return (total_task + 0.5 * lam * total_dev).mean()
 
 
 def sample_noise_batch(env, batch_size, horizon_steps, seed):
     rng = np.random.default_rng(seed)
-    arr = np.zeros((batch_size, horizon_steps, 4), dtype=np.float32)
-    for b in range(batch_size):
-        for k in range(horizon_steps):
-            arr[b, k] = env.noise_sample_np(rng).astype(np.float32)
-    return torch.tensor(arr, dtype=DTYPE, device=DEVICE)
+    samples = env.noise_sample(rng, (batch_size, horizon_steps))
+    return torch.as_tensor(samples, dtype=DTYPE, device=DEVICE)
 
 
 def optimize_trsoc_policy(
-    env,
-    ref,
-    ref_model,
-    x0,
-    horizon_steps,
-    Q_track,
-    R_task,
-    lam,
-    iters=700,
-    batch_size=64,
-    lr=5e-2,
+    env, ref, ref_model, x0, horizon_steps, Q_track, R_task, lam,
+    iters=700, batch_size=64, lr=5e-2,
 ):
-    policy = TimeVaryingAffinePolicy(horizon_steps=horizon_steps).to(DEVICE)
-
+    policy = TimeVaryingAffinePolicy(horizon_steps).to(DEVICE)
     with torch.no_grad():
-        for k in range(horizon_steps):
-            t = k * env.dt
-            uff = ref.u_ff(t)
-            policy.b[k] += torch.tensor(uff, dtype=DTYPE, device=DEVICE)
+        feedforward = np.array([ref.u_ff(k * env.dt) for k in range(horizon_steps)])
+        policy.b.copy_(torch.as_tensor(feedforward, dtype=DTYPE, device=DEVICE))
 
-    opt = torch.optim.Adam(policy.parameters(), lr=lr)
-    x0_batch = torch.tensor(np.repeat(x0[None, :], batch_size, axis=0), dtype=DTYPE, device=DEVICE)
-    Q_t = torch.tensor(Q_track, dtype=DTYPE, device=DEVICE)
-    R_t = torch.tensor(R_task, dtype=DTYPE, device=DEVICE)
-
+    optimizer = torch.optim.Adam(policy.parameters(), lr=lr)
+    x0_batch = torch.as_tensor(x0, dtype=DTYPE, device=DEVICE).expand(batch_size, -1)
+    Q = torch.as_tensor(Q_track, dtype=DTYPE, device=DEVICE)
+    R = torch.as_tensor(R_task, dtype=DTYPE, device=DEVICE)
     best_state = None
     best_loss = float("inf")
 
     for it in range(iters):
-        noise_batch = sample_noise_batch(env, batch_size, horizon_steps, seed=SEED + 1000 + it)
-        loss, _, _ = trsoc_loss_mc(
-            env=env,
-            ref=ref,
-            ref_model=ref_model,
-            policy=policy,
-            x0_batch=x0_batch,
-            noise_batch=noise_batch,
-            Q_track=Q_t,
-            R_task=R_t,
-            lam=lam,
-        )
-        opt.zero_grad()
+        noise = sample_noise_batch(env, batch_size, horizon_steps, seed=SEED + 1000 + it)
+        loss = trsoc_loss_mc(env, ref, ref_model, policy, x0_batch, noise, Q, R, lam)
+        optimizer.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(policy.parameters(), 10.0)
-        opt.step()
+        optimizer.step()
 
-        cur = float(loss.item())
-        if cur < best_loss:
-            best_loss = cur
-            best_state = {k: v.detach().cpu().clone() for k, v in policy.state_dict().items()}
+        # Retain the post-update checkpoint using this iteration's sampled loss.
+        sampled_loss = loss.item()
+        if sampled_loss < best_loss:
+            best_loss = sampled_loss
+            best_state = deepcopy(policy.state_dict())
 
+    if best_state is None:
+        raise RuntimeError(f"Policy optimization did not produce a finite loss for lambda={lam:g}.")
     policy.load_state_dict(best_state)
     return policy
 
 
-def make_policy_controller(policy_torch):
-    def ctrl(k, t, x_np):
+def make_policy_controller(policy):
+    def controller(k, t, x):
         with torch.no_grad():
-            x = torch.tensor(x_np[None, :], dtype=DTYPE, device=DEVICE)
-            u = policy_torch.action(k, x)[0].cpu().numpy()
-        return u
-    return ctrl
+            state = torch.as_tensor(x[None, :], dtype=DTYPE, device=DEVICE)
+            return policy.action(k, state)[0].numpy()
+
+    return controller
 
 
-def make_learned_reference_controller(ref_model, omega):
-    def ctrl(k, t, x_np):
+def make_learned_reference_controller(model, omega):
+    def controller(k, t, x):
         with torch.no_grad():
-            x = torch.tensor(x_np[None, :], dtype=DTYPE, device=DEVICE)
-            tt = torch.tensor([t], dtype=DTYPE, device=DEVICE)
-            u = learned_reference_control_torch(ref_model, tt, x, omega)[0].cpu().numpy()
-        return u
-    return ctrl
+            state = torch.as_tensor(x[None, :], dtype=DTYPE, device=DEVICE)
+            time = torch.tensor([t], dtype=DTYPE, device=DEVICE)
+            return model(time_state_features(time, state, omega))[0].numpy()
+
+    return controller
 
 
-def evaluate_rollout_metrics(
-    env: DoubleIntegrator2D,
-    ref: FigureEightReference,
-    ref_model: nn.Module,
-    xs: np.ndarray,
-    us: np.ndarray,
-    Q_track: np.ndarray,
-    R_task: np.ndarray,
-):
-    N = us.shape[0]
-    dt = env.dt
-    W = (1.0 / (env.sigma_v ** 2)) * np.eye(2)
-    task = 0.0
-    dev = 0.0
-    effort = 0.0
-    mismatch_ts = []
+def save_fit_quality_csv(env, ref, nominal, model, horizon_steps, path):
+    """Compare accelerations on the desired tracking trajectory (Fig. 4)."""
 
-    for k in range(N):
-        t = k * dt
-        x = xs[k]
-        u = us[k]
-        xref = ref.state_ref(t)
-
-        with torch.no_grad():
-            xt = torch.tensor(x[None, :], dtype=DTYPE, device=DEVICE)
-            tt = torch.tensor([t], dtype=DTYPE, device=DEVICE)
-            uref_hat = learned_reference_control_torch(ref_model, tt, xt, ref.omega)[0].cpu().numpy()
-
-        e = x - xref
-        d = u - uref_hat
-        task += (e.T @ Q_track @ e + u.T @ R_task @ u) * dt
-        dev += (d.T @ W @ d) * dt
-        effort += (u.T @ u) * dt
-        mismatch_ts.append(float(d.T @ W @ d))
-
-    return float(task), float(dev), float(effort), np.array(mismatch_ts)
+    learned = make_learned_reference_controller(model, ref.omega)
+    rows = []
+    for k in range(horizon_steps):
+        t = k * env.dt
+        x_ref = ref.state_ref(t)
+        rows.append((k, t, *nominal.control(t, x_ref), *learned(k, t, x_ref)))
+    experiment_io.write_csv(path, ("k", "t", "true_ax", "true_ay", "pred_ax", "pred_ay"), rows)
 
 
-def monte_carlo_metrics(
-    env,
-    ref,
-    ref_model,
-    controller_from_policy,
-    Q_track,
-    R_task,
-    x0,
-    horizon_steps,
-    n_rollouts,
-    seed,
-):
-    rng = np.random.default_rng(seed)
-    task_vals = []
-    dev_vals = []
-    effort_vals = []
-    saved = None
-
-    for i in range(n_rollouts):
-        rr = np.random.default_rng(int(rng.integers(0, 10_000_000)))
-        xs, us = env.rollout_np(x0, controller_from_policy, horizon_steps, rr)
-        task, dev, effort, mismatch_ts = evaluate_rollout_metrics(
-            env, ref, ref_model, xs, us, Q_track, R_task
-        )
-        task_vals.append(task)
-        dev_vals.append(dev)
-        effort_vals.append(effort)
-        if i == 0:
-            saved = {"xs": xs, "us": us, "mismatch_ts": mismatch_ts}
-
-    return {
-        "task_mean": float(np.mean(task_vals)),
-        "task_std": float(np.std(task_vals)),
-        "dev_mean": float(np.mean(dev_vals)),
-        "dev_std": float(np.std(dev_vals)),
-        "effort_mean": float(np.mean(effort_vals)),
-        "effort_std": float(np.std(effort_vals)),
-        "sample_rollout": saved,
-    }
-
-
-def save_summary_csv(results, path: Path):
-    fieldnames = [
-        "label", "lambda", "task_mean", "task_std",
-        "dev_mean", "dev_std", "effort_mean", "effort_std",
-    ]
-    with path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for r in results:
-            lam_val = r["lambda"]
-            writer.writerow(
-                {
-                    "label": r["label"],
-                    "lambda": "" if np.isnan(lam_val) else lam_val,
-                    "task_mean": r["task_mean"],
-                    "task_std": r["task_std"],
-                    "dev_mean": r["dev_mean"],
-                    "dev_std": r["dev_std"],
-                    "effort_mean": r["effort_mean"],
-                    "effort_std": r["effort_std"],
-                }
-            )
-
-
-def save_reference_csv(env, ref, horizon_steps: int, path: Path):
-    fieldnames = ["k", "t", "px_ref", "py_ref", "vx_ref", "vy_ref"]
-    with path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        for k in range(horizon_steps + 1):
-            t = k * env.dt
-            xref = ref.state_ref(t)
-            writer.writerow(
-                {
-                    "k": k, "t": t,
-                    "px_ref": xref[0], "py_ref": xref[1],
-                    "vx_ref": xref[2], "vy_ref": xref[3],
-                }
-            )
-
-
-def save_rollouts_csv(results, env, horizon_steps: int, path: Path):
-    fieldnames = [
-        "label", "lambda", "k", "t",
-        "px", "py", "vx", "vy",
-        "ux", "uy", "u_norm", "mismatch",
-    ]
-    with path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-
-        for r in results:
-            xs = r["sample_rollout"]["xs"]
-            us = r["sample_rollout"]["us"]
-            mismatch_ts = r["sample_rollout"]["mismatch_ts"]
-
-            for k in range(horizon_steps):
-                t = k * env.dt
-                x = xs[k]
-                u = us[k]
-                writer.writerow(
-                    {
-                        "label": r["label"],
-                        "lambda": "" if np.isnan(r["lambda"]) else r["lambda"],
-                        "k": k, "t": t,
-                        "px": x[0], "py": x[1], "vx": x[2], "vy": x[3],
-                        "ux": u[0], "uy": u[1], "u_norm": float(np.linalg.norm(u)),
-                        "mismatch": mismatch_ts[k],
-                    }
-                )
-
-            x_last = xs[horizon_steps]
-            writer.writerow(
-                {
-                    "label": r["label"],
-                    "lambda": "" if np.isnan(r["lambda"]) else r["lambda"],
-                    "k": horizon_steps,
-                    "t": horizon_steps * env.dt,
-                    "px": x_last[0], "py": x_last[1], "vx": x_last[2], "vy": x_last[3],
-                    "ux": "", "uy": "", "u_norm": "", "mismatch": "",
-                }
-            )
-
-
-def save_fit_quality_csv(env, ref, nominal, ref_model, horizon_steps: int, path: Path):
-    fieldnames = ["k", "t", "true_ax", "true_ay", "pred_ax", "pred_ay"]
-    with path.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        tvals = np.arange(horizon_steps) * env.dt
-        xrefs = np.array([ref.state_ref(tt) for tt in tvals])
-        true_u = np.array([nominal.control(tt, xx) for tt, xx in zip(tvals, xrefs)])
-
-        with torch.no_grad():
-            for k, (tt, xx, uu_true) in enumerate(zip(tvals, xrefs, true_u)):
-                xt = torch.tensor(xx[None, :], dtype=DTYPE, device=DEVICE)
-                tt_t = torch.tensor([tt], dtype=DTYPE, device=DEVICE)
-                pred = learned_reference_control_torch(ref_model, tt_t, xt, ref.omega)[0].cpu().numpy()
-                writer.writerow(
-                    {
-                        "k": k, "t": tt,
-                        "true_ax": uu_true[0], "true_ay": uu_true[1],
-                        "pred_ax": pred[0], "pred_ay": pred[1],
-                    }
-                )
-
-
-def run_experiment():
-    env = DoubleIntegrator2D(dt=0.05, sigma_p=0.05, sigma_v=0.20)
-    ref = FigureEightReference(a=1.5, b=1.0, omega=1.0)
-    nominal = NominalTracker(ref=ref, kp=2.0, kd=1.0)
-
-    T = 7.5
+def run_experiment(quick=False):
+    torch.manual_seed(SEED)
+    env = simulation.DoubleIntegrator2D()
+    ref = simulation.FigureEightReference()
+    nominal = simulation.NominalTracker(ref)
+    T = simulation.HORIZON
     N = int(T / env.dt)
-    x0 = np.array([2.0, 1.0, 0.0, 0.0])
-    Q_track = np.diag([8.0, 8.0, 1.5, 1.5]).astype(np.float64)
-    R_task = (0.05 * np.eye(2)).astype(np.float64)
-    lambdas = [0.0, 1e-3, 1e-2, 1e-1, 1.0, 10.0]
+    x0 = simulation.INITIAL_STATE.copy()
+    Q, R = simulation.Q, simulation.R
 
-    X_data, T_data, Xnext_data = collect_offline_data(
-        env=env, nominal=nominal, horizon_steps=N, n_trajs=120, seed=111
-    )
+    n_trajs, epochs, iterations, n_rollouts = (12, 3, 5, 4) if quick else (120, 500, 700, 100)
+    data = collect_offline_data(env, nominal, N, n_trajs=n_trajs, seed=111)
+    LOGGER.info("Fitting reference acceleration to %d transitions", len(data[0]))
+    ref_model, val_mse = train_reference_drift_model(*data, env, ref.omega, epochs=epochs)
+    ref_model.eval().requires_grad_(False)
+    ref_model.zero_grad(set_to_none=True)
 
-    ref_model, val_mse = train_reference_drift_model(
-        X_data, T_data, Xnext_data, env=env, omega=ref.omega,
-        epochs=500, batch_size=256, lr=1e-3, weight_decay=1e-5,
-    )
-    ref_model.eval()
+    nominal_control = simulation.make_nominal_controller(nominal)
+    learned_control = make_learned_reference_controller(ref_model, ref.omega)
 
-    nominal_ctrl = lambda k, t, x: nominal.control(t, x)
-    learned_ref_ctrl = make_learned_reference_controller(ref_model, ref.omega)
-
-    results = []
-
-    nominal_metrics = monte_carlo_metrics(env, ref, ref_model, nominal_ctrl, Q_track, R_task, x0, N, 100, 222)
-    results.append({"label": "nominal_data_gen", "lambda": np.nan, **nominal_metrics})
-
-    learned_ref_metrics = monte_carlo_metrics(env, ref, ref_model, learned_ref_ctrl, Q_track, R_task, x0, N, 100, 333)
-    results.append({"label": "learned_ref", "lambda": np.nan, **learned_ref_metrics})
-
-    for lam in lambdas:
-        policy = optimize_trsoc_policy(
-            env=env, ref=ref, ref_model=ref_model, x0=x0, horizon_steps=N,
-            Q_track=Q_track, R_task=R_task, lam=lam, iters=700, batch_size=64, lr=5e-2,
+    def evaluate(controller, seed):
+        return simulation.monte_carlo_metrics(
+            env, ref, learned_control, controller, Q, R, x0, N, n_rollouts, seed
         )
-        ctrl = make_policy_controller(policy)
-        metrics = monte_carlo_metrics(env, ref, ref_model, ctrl, Q_track, R_task, x0, N, 100, 444 + int(1000 * lam))
+
+    results = [
+        {"label": "nominal_data_gen", "lambda": np.nan, **evaluate(nominal_control, 222)},
+        {"label": "learned_ref", "lambda": np.nan, **evaluate(learned_control, 333)},
+    ]
+    for lam in simulation.LAMBDAS:
+        LOGGER.info("Optimizing and evaluating lambda=%g", lam)
+        policy = optimize_trsoc_policy(env, ref, ref_model, x0, N, Q, R, lam, iters=iterations)
+        metrics = evaluate(make_policy_controller(policy), seed=444 + int(1000 * lam))
         results.append({"label": f"lambda={lam:g}", "lambda": lam, **metrics})
 
     return env, ref, nominal, ref_model, x0, T, N, results, val_mse
 
 
 def main():
-    out_dir = Path("experiment_2_csv")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--output-dir", type=Path,
+        help="Directory for the CSV files (defaults to experiment_2_csv or experiment_2_quick).",
+    )
+    parser.add_argument(
+        "--quick", action="store_true", help="Use fewer data rollouts, training steps and evaluations."
+    )
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    default_dir = "experiment_2_quick" if args.quick else "experiment_2_csv"
+    output_dir = args.output_dir or Path(default_dir)
 
-    env, ref, nominal, ref_model, x0, T, N, results, val_mse = run_experiment()
-
-    save_summary_csv(results, out_dir / "summary.csv")
-    save_reference_csv(env, ref, N, out_dir / "reference.csv")
-    save_rollouts_csv(results, env, N, out_dir / "rollouts.csv")
-    save_fit_quality_csv(env, ref, nominal, ref_model, N, out_dir / "fit_quality.csv")
-
-    with (out_dir / "meta.txt").open("w") as f:
-        f.write(f"validation_mse,{val_mse}\n")
-        f.write(f"T,{T}\n")
-        f.write(f"N,{N}\n")
-        f.write(f"x0,{x0.tolist()}\n")
-
-    print("=== Data-driven reference experiment (learned drift f0) ===")
-    print(f"validation MSE for learned reference drift component: {val_mse:.6f}")
-    for r in results:
-        print(
-            f"{r['label']:>16s} | "
-            f"task = {r['task_mean']:.3f} ± {r['task_std']:.3f} | "
-            f"dev = {r['dev_mean']:.3f} ± {r['dev_std']:.3f} | "
-            f"effort = {r['effort_mean']:.3f} ± {r['effort_std']:.3f}"
-        )
-
-    print(f"\nSaved CSV files to: {out_dir.resolve()}")
-    print(f"  - {out_dir / 'summary.csv'}")
-    print(f"  - {out_dir / 'reference.csv'}")
-    print(f"  - {out_dir / 'rollouts.csv'}")
-    print(f"  - {out_dir / 'fit_quality.csv'}")
-    print(f"  - {out_dir / 'meta.txt'}")
+    env, ref, nominal, model, x0, T, N, results, val_mse = run_experiment(quick=args.quick)
+    experiment_io.write_results(output_dir, results, env, ref, N)
+    save_fit_quality_csv(env, ref, nominal, model, N, output_dir / "fit_quality.csv")
+    (output_dir / "meta.txt").write_text(
+        f"validation_mse,{val_mse}\nT,{T}\nN,{N}\nx0,{x0.tolist()}\n", encoding="utf-8"
+    )
+    print(f"Reference validation MSE = {val_mse:.6f}")
+    experiment_io.print_summary(results, output_dir)
 
 
 if __name__ == "__main__":

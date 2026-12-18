@@ -1,4 +1,9 @@
-/.DS_Store
-/.vscode
-/experiment_1_csv
-/experiment_2_csv
+.DS_Store
+/.vscode/
+/.venv/
+__pycache__/
+*.py[cod]
+
+/experiment_1_csv/
+/experiment_2_csv/
+/experiment_2_quick/
